@@ -1,0 +1,5 @@
+forge-mod/build/
+forge-mod/.gradle/
+forge-mod/run/
+vps-browser-server/node_modules/
+.DS_Store

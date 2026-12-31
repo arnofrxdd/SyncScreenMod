@@ -1,0 +1,26 @@
+modLoader="javafml"
+loaderVersion="[47,)"
+license="MIT"
+
+[[mods]]
+modId="syncscreen"
+version="1.0.0"
+displayName="SyncScreen"
+description='''
+Server-authoritative synced web browser screen block for Minecraft 1.20.1 Forge.
+'''
+
+[[dependencies.syncscreen]]
+    modId="forge"
+    mandatory=true
+    versionRange="[47,)"
+    ordering="NONE"
+    side="BOTH"
+
+[[dependencies.syncscreen]]
+    modId="minecraft"
+    mandatory=true
+    versionRange="[1.20.1,1.21)"
+    ordering="NONE"
+    side="BOTH"
+

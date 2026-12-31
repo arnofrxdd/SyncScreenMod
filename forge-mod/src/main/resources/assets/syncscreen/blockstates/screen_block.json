@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "syncscreen:block/screen_block" }
+  }
+}
