@@ -27,6 +27,7 @@ public class ClientAudioPlayer {
     private static AVFrame opusFrame;
     private static SwrContext swrCtx;
     private static BytePointer pcmOutPtr;
+    private static PointerPointer<BytePointer> pcmOutPtrArr;
     private static boolean opusReady = false;
 
     public static synchronized void init() {
@@ -56,6 +57,8 @@ public class ClientAudioPlayer {
             opusPkt = av_packet_alloc();
             opusFrame = av_frame_alloc();
             pcmOutPtr = new BytePointer(av_malloc(16384));
+            pcmOutPtrArr = new PointerPointer<>(1);
+            pcmOutPtrArr.put(0, pcmOutPtr);
             opusReady = true;
         } catch (Throwable t) {
             t.printStackTrace();
@@ -76,18 +79,20 @@ public class ClientAudioPlayer {
 
             while (avcodec_receive_frame(opusCtx, opusFrame) >= 0) {
                 if (swrCtx == null) {
-                    swrCtx = swr_alloc();
+                    swrCtx = new SwrContext();
                     AVChannelLayout outLayout = new AVChannelLayout();
                     av_channel_layout_default(outLayout, 2);
-                    swr_alloc_set_opts2(
+                    if (swr_alloc_set_opts2(
                         swrCtx,
                         outLayout, AV_SAMPLE_FMT_S16, 48000,
                         opusFrame.ch_layout(), opusFrame.format(), opusFrame.sample_rate(),
                         0, null
-                    );
-                    swr_init(swrCtx);
+                    ) < 0 || swr_init(swrCtx) < 0) {
+                        swrCtx = null;
+                        continue;
+                    }
                 }
-                int outSamples = swr_convert(swrCtx, new PointerPointer<>(pcmOutPtr), 4096, opusFrame.data(), opusFrame.nb_samples());
+                int outSamples = swr_convert(swrCtx, pcmOutPtrArr, 4096, opusFrame.data(), opusFrame.nb_samples());
                 if (outSamples > 0) {
                     int byteCount = outSamples * 2 * 2;
                     byte[] pcm = new byte[byteCount];
