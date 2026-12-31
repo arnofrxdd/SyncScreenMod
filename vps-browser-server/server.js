@@ -81,7 +81,7 @@ async function main() {
     packet[0] = typeByte;
     payload.copy(packet, 1);
     for (const ws of viewers) {
-      if (ws.readyState === 1 && ws.bufferedAmount < 1024 * 1024) {
+      if (ws.readyState === 1 && ws.bufferedAmount < 128 * 1024) {
         ws.send(packet);
       }
     }
@@ -90,7 +90,9 @@ async function main() {
   // 1. FFmpeg 60 FPS x11grab -> H.264 Baseline Zero-Latency Annex-B stream
   const vProc = spawn("ffmpeg", [
     "-loglevel", "error",
-    "-thread_queue_size", "512",
+    "-fflags", "nobuffer",
+    "-flags", "low_delay",
+    "-thread_queue_size", "2",
     "-f", "x11grab",
     "-video_size", `${WIDTH}x${HEIGHT}`,
     "-framerate", "60",
@@ -169,7 +171,8 @@ async function main() {
   opusSock.bind(18767, "127.0.0.1", () => {
     spawn("ffmpeg", [
       "-loglevel", "error",
-      "-thread_queue_size", "512",
+      "-fflags", "nobuffer",
+      "-thread_queue_size", "8",
       "-f", "pulse",
       "-i", "BrowserAudio.monitor",
       "-ac", "2",

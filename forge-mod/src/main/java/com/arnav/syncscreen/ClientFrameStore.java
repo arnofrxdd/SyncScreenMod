@@ -19,6 +19,7 @@ import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.bytedeco.ffmpeg.global.avcodec.*;
 import static org.bytedeco.ffmpeg.global.avutil.*;
@@ -31,6 +32,11 @@ public class ClientFrameStore {
     private static int texHeight = 0;
 
     private static final BlockingQueue<byte[]> frameQueue = new LinkedBlockingQueue<>(4);
+    private static final AtomicBoolean uploadScheduled = new AtomicBoolean(false);
+    private static volatile byte[] latestUploadBytes;
+    private static volatile int latestW;
+    private static volatile int latestH;
+    private static volatile int latestStride;
     private static volatile boolean threadStarted = false;
 
     public static void updateH264Frame(byte[] annexBFrame) {
@@ -147,27 +153,41 @@ public class ClientFrameStore {
                     bufIdx ^= 1;
                     rgbaFrame.data(0).get(copy, 0, byteCount);
 
-                    Minecraft.getInstance().execute(() -> {
-                        if (texture == null || texWidth != w || texHeight != h) {
-                            if (texture != null) texture.close();
-                            texture = new DynamicTexture(new NativeImage(w, h, false));
-                            texWidth = w;
-                            texHeight = h;
-                            textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
-                        }
-                        NativeImage nativeImg = texture.getPixels();
-                        if (nativeImg != null) {
-                            IntBuffer intBuf = ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
-                            int rowInts = stride / 4;
-                            for (int y = 0; y < h; y++) {
-                                int rowOffset = y * rowInts;
-                                for (int x = 0; x < w; x++) {
-                                    nativeImg.setPixelRGBA(x, y, intBuf.get(rowOffset + x));
-                                }
+                    latestUploadBytes = copy;
+                    latestW = w;
+                    latestH = h;
+                    latestStride = stride;
+
+                    if (uploadScheduled.compareAndSet(false, true)) {
+                        Minecraft.getInstance().execute(() -> {
+                            uploadScheduled.set(false);
+                            byte[] pixels = latestUploadBytes;
+                            int uw = latestW;
+                            int uh = latestH;
+                            int uStride = latestStride;
+                            if (pixels == null || uw <= 0 || uh <= 0) return;
+
+                            if (texture == null || texWidth != uw || texHeight != uh) {
+                                if (texture != null) texture.close();
+                                texture = new DynamicTexture(new NativeImage(uw, uh, false));
+                                texWidth = uw;
+                                texHeight = uh;
+                                textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
                             }
-                            texture.upload();
-                        }
-                    });
+                            NativeImage nativeImg = texture.getPixels();
+                            if (nativeImg != null) {
+                                IntBuffer intBuf = ByteBuffer.wrap(pixels).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+                                int rowInts = uStride / 4;
+                                for (int y = 0; y < uh; y++) {
+                                    int rowOffset = y * rowInts;
+                                    for (int x = 0; x < uw; x++) {
+                                        nativeImg.setPixelRGBA(x, y, intBuf.get(rowOffset + x));
+                                    }
+                                }
+                                texture.upload();
+                            }
+                        });
+                    }
                 }
             } catch (InterruptedException e) {
                 break;
