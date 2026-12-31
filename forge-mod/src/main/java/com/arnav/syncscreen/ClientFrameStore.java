@@ -4,10 +4,13 @@ import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.ResourceLocation;
+import org.lwjgl.BufferUtils;
+import org.lwjgl.opengl.GL11;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.nio.ByteBuffer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
@@ -17,6 +20,7 @@ public class ClientFrameStore {
     private static ResourceLocation textureId;
     private static int texWidth = 0;
     private static int texHeight = 0;
+    private static ByteBuffer reusableRgbaBuffer;
 
     private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "SyncScreen-JPEG-Decoder");
@@ -27,7 +31,6 @@ public class ClientFrameStore {
     private static volatile boolean decoding = false;
 
     public static void updateFrame(byte[] jpegBytes) {
-        // Drop intermediate queued frames if decoder is busy so latency stays near-zero
         pendingJpeg.set(jpegBytes);
         if (!decoding) {
             decoding = true;
@@ -48,30 +51,32 @@ public class ClientFrameStore {
                 int h = img.getHeight();
                 int[] argbPixels = img.getRGB(0, 0, w, h, null, 0, w);
 
-                NativeImage nativeImg = new NativeImage(w, h, false);
-                for (int y = 0; y < h; y++) {
-                    int row = y * w;
-                    for (int x = 0; x < w; x++) {
-                        int argb = argbPixels[row + x];
-                        int a = (argb >> 24) & 0xFF;
-                        int r = (argb >> 16) & 0xFF;
-                        int g = (argb >> 8) & 0xFF;
-                        int b = argb & 0xFF;
-                        nativeImg.setPixelRGBA(x, y, (a << 24) | (b << 16) | (g << 8) | r);
-                    }
+                int byteSize = w * h * 4;
+                if (reusableRgbaBuffer == null || reusableRgbaBuffer.capacity() != byteSize) {
+                    reusableRgbaBuffer = BufferUtils.createByteBuffer(byteSize);
                 }
+                reusableRgbaBuffer.clear();
 
+                for (int i = 0; i < argbPixels.length; i++) {
+                    int argb = argbPixels[i];
+                    reusableRgbaBuffer.put((byte) ((argb >> 16) & 0xFF)); // R
+                    reusableRgbaBuffer.put((byte) ((argb >> 8) & 0xFF));  // G
+                    reusableRgbaBuffer.put((byte) (argb & 0xFF));         // B
+                    reusableRgbaBuffer.put((byte) 0xFF);                  // A
+                }
+                reusableRgbaBuffer.flip();
+
+                final ByteBuffer uploadBuf = reusableRgbaBuffer;
                 Minecraft.getInstance().execute(() -> {
                     if (texture == null || texWidth != w || texHeight != h) {
                         if (texture != null) texture.close();
-                        texture = new DynamicTexture(nativeImg);
+                        texture = new DynamicTexture(new NativeImage(w, h, false));
                         texWidth = w;
                         texHeight = h;
                         textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
-                    } else {
-                        texture.setPixels(nativeImg);
-                        texture.upload();
                     }
+                    texture.bind();
+                    GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0, w, h, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, uploadBuf);
                 });
             }
         } catch (Exception ignored) {

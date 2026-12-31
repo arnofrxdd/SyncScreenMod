@@ -1,7 +1,9 @@
+const { spawn } = require("child_process");
 const { chromium } = require("playwright");
 const { WebSocketServer } = require("ws");
 
-const PORT = Number(process.env.PORT || 8765);
+const CONTROL_PORT = Number(process.env.CONTROL_PORT || 8765);
+const STREAM_PORT = Number(process.env.STREAM_PORT || 8766);
 const WIDTH = 1280;
 const HEIGHT = 720;
 
@@ -11,43 +13,12 @@ async function main() {
   const page = context.pages()[0] || await context.newPage();
   await page.setViewportSize({ width: WIDTH, height: HEIGHT });
 
-  const cdp = await context.newCDPSession(page);
+  // Control WebSocket (Forge Server -> Headless Chrome)
+  const controlWss = new WebSocketServer({ host: "127.0.0.1", port: CONTROL_PORT });
+  console.log(`[SyncScreen] Control WS listening on ws://127.0.0.1:${CONTROL_PORT}`);
 
-  const wss = new WebSocketServer({ host: "127.0.0.1", port: PORT });
-  console.log(`[SyncScreen] 720p Real Chromium (CDP) listening on ws://127.0.0.1:${PORT}`);
-
-  const clients = new Set();
-
-  await cdp.send("Page.startScreencast", {
-    format: "jpeg",
-    quality: 80,
-    maxWidth: WIDTH,
-    maxHeight: HEIGHT,
-    everyNthFrame: 1
-  });
-
-  cdp.on("Page.screencastFrame", async (event) => {
-    try {
-      await cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId });
-    } catch (_) {}
-
-    if (clients.size === 0) return;
-    const buf = Buffer.from(event.data, "base64");
-    for (const ws of clients) {
-      if (ws.readyState === 1 && ws.bufferedAmount < 512 * 1024) {
-        ws.send(buf);
-      }
-    }
-  });
-
-  wss.on("connection", (ws) => {
-    clients.add(ws);
-    console.log(`[SyncScreen] Forge server connected (${clients.size})`);
-
-    page.screenshot({ type: "jpeg", quality: 80 }).then((buf) => {
-      if (ws.readyState === 1) ws.send(buf);
-    }).catch(() => {});
-
+  controlWss.on("connection", (ws) => {
+    console.log("[SyncScreen] Forge server connected to control WS");
     ws.on("message", async (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
@@ -85,8 +56,88 @@ async function main() {
         console.error("[SyncScreen] Input error:", err.message);
       }
     });
+  });
 
-    ws.on("close", () => clients.delete(ws));
+  // Out-of-band 60 FPS Video + 48kHz Audio Stream WebSocket (VPS -> Clients directly)
+  const streamWss = new WebSocketServer({ host: "0.0.0.0", port: STREAM_PORT });
+  const viewers = new Set();
+  console.log(`[SyncScreen] 60fps A/V Stream WS listening on ws://0.0.0.0:${STREAM_PORT}`);
+
+  streamWss.on("connection", (ws) => {
+    viewers.add(ws);
+    console.log(`[SyncScreen] Viewer connected (${viewers.size} active)`);
+    ws.on("close", () => viewers.delete(ws));
+  });
+
+  function broadcastPacket(typeByte, payload) {
+    if (viewers.size === 0) return;
+    const packet = Buffer.allocUnsafe(1 + payload.length);
+    packet[0] = typeByte;
+    payload.copy(packet, 1);
+    for (const ws of viewers) {
+      if (ws.readyState === 1 && ws.bufferedAmount < 1024 * 1024) {
+        ws.send(packet);
+      }
+    }
+  }
+
+  // 1. FFmpeg 60 FPS x11grab MJPEG stream
+  const vProc = spawn("ffmpeg", [
+    "-loglevel", "error",
+    "-f", "x11grab",
+    "-video_size", `${WIDTH}x${HEIGHT}`,
+    "-framerate", "60",
+    "-i", ":99",
+    "-f", "image2pipe",
+    "-vcodec", "mjpeg",
+    "-q:v", "5",
+    "pipe:1"
+  ]);
+
+  let vBuf = Buffer.alloc(0);
+  const SOI = Buffer.from([0xff, 0xd8]);
+  const EOI = Buffer.from([0xff, 0xd9]);
+
+  vProc.stdout.on("data", (chunk) => {
+    vBuf = Buffer.concat([vBuf, chunk]);
+    while (true) {
+      const start = vBuf.indexOf(SOI);
+      if (start === -1) {
+        vBuf = Buffer.alloc(0);
+        break;
+      }
+      const end = vBuf.indexOf(EOI, start + 2);
+      if (end === -1) {
+        if (start > 0) vBuf = vBuf.subarray(start);
+        break;
+      }
+      const frame = vBuf.subarray(start, end + 2);
+      vBuf = vBuf.subarray(end + 2);
+      broadcastPacket(0x01, frame);
+    }
+  });
+
+  // 2. FFmpeg 48kHz Stereo 16-bit PCM Audio from PulseAudio BrowserAudio.monitor
+  const aProc = spawn("ffmpeg", [
+    "-loglevel", "error",
+    "-f", "pulse",
+    "-i", "BrowserAudio.monitor",
+    "-ac", "2",
+    "-ar", "48000",
+    "-f", "s16le",
+    "pipe:1"
+  ]);
+
+  let aBuf = Buffer.alloc(0);
+  const AUDIO_CHUNK_BYTES = 3840; // 20ms of 48kHz stereo 16-bit PCM
+
+  aProc.stdout.on("data", (chunk) => {
+    aBuf = Buffer.concat([aBuf, chunk]);
+    while (aBuf.length >= AUDIO_CHUNK_BYTES) {
+      const slice = aBuf.subarray(0, AUDIO_CHUNK_BYTES);
+      aBuf = aBuf.subarray(AUDIO_CHUNK_BYTES);
+      broadcastPacket(0x02, slice);
+    }
   });
 }
 
