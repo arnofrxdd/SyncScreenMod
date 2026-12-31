@@ -4,14 +4,11 @@ import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.ResourceLocation;
-import org.lwjgl.BufferUtils;
-import org.lwjgl.opengl.GL11;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferByte;
 import java.io.ByteArrayInputStream;
-import java.nio.ByteBuffer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
@@ -21,7 +18,6 @@ public class ClientFrameStore {
     private static ResourceLocation textureId;
     private static int texWidth = 0;
     private static int texHeight = 0;
-    private static ByteBuffer reusableRgbaBuffer;
 
     private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "SyncScreen-JPEG-Decoder");
@@ -50,32 +46,27 @@ public class ClientFrameStore {
 
                 int w = img.getWidth();
                 int h = img.getHeight();
-                int byteSize = w * h * 4;
-                if (reusableRgbaBuffer == null || reusableRgbaBuffer.capacity() != byteSize) {
-                    reusableRgbaBuffer = BufferUtils.createByteBuffer(byteSize);
-                }
-                reusableRgbaBuffer.clear();
+                int[] abgrPixels = new int[w * h];
 
                 if (img.getType() == BufferedImage.TYPE_3BYTE_BGR) {
                     byte[] bgr = ((DataBufferByte) img.getRaster().getDataBuffer()).getData();
-                    for (int i = 0; i < bgr.length; i += 3) {
-                        reusableRgbaBuffer.put(bgr[i + 2]); // R
-                        reusableRgbaBuffer.put(bgr[i + 1]); // G
-                        reusableRgbaBuffer.put(bgr[i]);     // B
-                        reusableRgbaBuffer.put((byte) 0xFF);
+                    for (int i = 0, p = 0; i < bgr.length && p < abgrPixels.length; i += 3, p++) {
+                        int b = bgr[i] & 0xFF;
+                        int g = bgr[i + 1] & 0xFF;
+                        int r = bgr[i + 2] & 0xFF;
+                        abgrPixels[p] = 0xFF000000 | (b << 16) | (g << 8) | r;
                     }
                 } else {
-                    int[] argbPixels = img.getRGB(0, 0, w, h, null, 0, w);
-                    for (int argb : argbPixels) {
-                        reusableRgbaBuffer.put((byte) ((argb >> 16) & 0xFF));
-                        reusableRgbaBuffer.put((byte) ((argb >> 8) & 0xFF));
-                        reusableRgbaBuffer.put((byte) (argb & 0xFF));
-                        reusableRgbaBuffer.put((byte) 0xFF);
+                    int[] argb = img.getRGB(0, 0, w, h, null, 0, w);
+                    for (int i = 0; i < argb.length; i++) {
+                        int c = argb[i];
+                        int r = (c >> 16) & 0xFF;
+                        int g = (c >> 8) & 0xFF;
+                        int b = c & 0xFF;
+                        abgrPixels[i] = 0xFF000000 | (b << 16) | (g << 8) | r;
                     }
                 }
-                reusableRgbaBuffer.flip();
 
-                final ByteBuffer uploadBuf = reusableRgbaBuffer;
                 Minecraft.getInstance().execute(() -> {
                     if (texture == null || texWidth != w || texHeight != h) {
                         if (texture != null) texture.close();
@@ -84,8 +75,16 @@ public class ClientFrameStore {
                         texHeight = h;
                         textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
                     }
-                    texture.bind();
-                    GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0, w, h, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, uploadBuf);
+                    NativeImage nativeImg = texture.getPixels();
+                    if (nativeImg != null) {
+                        for (int y = 0; y < h; y++) {
+                            int row = y * w;
+                            for (int x = 0; x < w; x++) {
+                                nativeImg.setPixelRGBA(x, y, abgrPixels[row + x]);
+                            }
+                        }
+                        texture.upload();
+                    }
                 });
             }
         } catch (Exception ignored) {
