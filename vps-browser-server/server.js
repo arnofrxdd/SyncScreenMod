@@ -1,15 +1,11 @@
 const { spawn } = require("child_process");
 const { chromium } = require("playwright");
 const { WebSocketServer } = require("ws");
-const sharp = require("sharp");
 
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 8765);
 const STREAM_PORT = Number(process.env.STREAM_PORT || 8766);
 const WIDTH = 1280;
 const HEIGHT = 720;
-const TILE_SIZE = 80; // 16 x 9 = 144 tiles
-const COLS = WIDTH / TILE_SIZE;
-const ROWS = HEIGHT / TILE_SIZE;
 
 async function main() {
   const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
@@ -63,17 +59,26 @@ async function main() {
 
   const streamWss = new WebSocketServer({ host: "0.0.0.0", port: STREAM_PORT });
   const viewers = new Set();
-  let forceFullKeyframe = false;
-  console.log(`[SyncScreen] noVNC-style Dirty-Tile Stream WS listening on ws://0.0.0.0:${STREAM_PORT}`);
+  let lastSpsPps = null; // Cache SPS/PPS so new viewers can decode immediately
+  console.log(`[SyncScreen] Parsec-Style 60fps H.264 Stream WS listening on ws://0.0.0.0:${STREAM_PORT}`);
 
   streamWss.on("connection", (ws) => {
     viewers.add(ws);
-    forceFullKeyframe = true; // Send all tiles to new viewer
     console.log(`[SyncScreen] Viewer connected (${viewers.size} active)`);
+    if (lastSpsPps && ws.readyState === 1) {
+      const pkt = Buffer.allocUnsafe(1 + lastSpsPps.length);
+      pkt[0] = 0x04;
+      lastSpsPps.copy(pkt, 1);
+      ws.send(pkt);
+    }
     ws.on("close", () => viewers.delete(ws));
   });
 
-  function broadcastRaw(packet) {
+  function broadcastPacket(typeByte, payload) {
+    if (viewers.size === 0) return;
+    const packet = Buffer.allocUnsafe(1 + payload.length);
+    packet[0] = typeByte;
+    payload.copy(packet, 1);
     for (const ws of viewers) {
       if (ws.readyState === 1 && ws.bufferedAmount < 1024 * 1024) {
         ws.send(packet);
@@ -81,119 +86,67 @@ async function main() {
     }
   }
 
-  // 1. FFmpeg raw RGB24 capture at 30 FPS for ultra-fast dirty-tile diffing
-  const FRAME_BYTES = WIDTH * HEIGHT * 3;
+  // 1. FFmpeg 60 FPS x11grab -> H.264 Baseline Zero-Latency Annex-B stream
   const vProc = spawn("ffmpeg", [
     "-loglevel", "error",
     "-f", "x11grab",
     "-video_size", `${WIDTH}x${HEIGHT}`,
-    "-framerate", "30",
+    "-framerate", "60",
     "-i", ":99",
-    "-f", "rawvideo",
-    "-pix_fmt", "rgb24",
+    "-c:v", "libx264",
+    "-preset", "ultrafast",
+    "-tune", "zerolatency",
+    "-profile:v", "baseline",
+    "-pix_fmt", "yuv420p",
+    "-g", "30",
+    "-bf", "0",
+    "-b:v", "2200k",
+    "-maxrate", "2800k",
+    "-bufsize", "1200k",
+    "-f", "h264",
     "pipe:1"
   ]);
 
-  let vBuf = Buffer.alloc(0);
-  let prevFrame = null;
-  let encoding = false;
-  let latestFrame = null;
+  // Split H.264 Annex-B stream by 0x00000001 start codes and batch into Access Units (frames)
+  let h264Buf = Buffer.alloc(0);
+  const START_CODE = Buffer.from([0x00, 0x00, 0x00, 0x01]);
+  let pendingAu = [];
+  let sps = null;
+  let pps = null;
 
   vProc.stdout.on("data", (chunk) => {
-    vBuf = Buffer.concat([vBuf, chunk]);
-    while (vBuf.length >= FRAME_BYTES) {
-      latestFrame = vBuf.subarray(0, FRAME_BYTES);
-      vBuf = vBuf.subarray(FRAME_BYTES);
-    }
-    if (latestFrame && !encoding && viewers.size > 0) {
-      processLatestFrame();
+    h264Buf = Buffer.concat([h264Buf, chunk]);
+    while (true) {
+      const idx1 = h264Buf.indexOf(START_CODE);
+      if (idx1 === -1) break;
+      const idx2 = h264Buf.indexOf(START_CODE, idx1 + 4);
+      if (idx2 === -1) {
+        if (idx1 > 0) h264Buf = h264Buf.subarray(idx1);
+        break;
+      }
+
+      const nalWithStart = h264Buf.subarray(idx1, idx2);
+      h264Buf = h264Buf.subarray(idx2);
+
+      const nalType = nalWithStart[4] & 0x1F;
+      if (nalType === 7) {
+        sps = Buffer.from(nalWithStart);
+      } else if (nalType === 8) {
+        pps = Buffer.from(nalWithStart);
+        if (sps && pps) {
+          lastSpsPps = Buffer.concat([sps, pps]);
+        }
+      }
+
+      pendingAu.push(nalWithStart);
+      // Slice NALs (1 = non-IDR, 5 = IDR keyframe) complete a frame
+      if (nalType === 1 || nalType === 5) {
+        const frameBuf = Buffer.concat(pendingAu);
+        pendingAu = [];
+        broadcastPacket(0x04, frameBuf);
+      }
     }
   });
-
-  async function processLatestFrame() {
-    encoding = true;
-    try {
-      while (latestFrame && viewers.size > 0) {
-        const frame = latestFrame;
-        latestFrame = null;
-
-        const sendAll = forceFullKeyframe || prevFrame === null;
-        forceFullKeyframe = false;
-
-        const dirtyTiles = [];
-        for (let ty = 0; ty < ROWS; ty++) {
-          for (let tx = 0; tx < COLS; tx++) {
-            if (sendAll || tileChanged(frame, prevFrame, tx, ty)) {
-              dirtyTiles.push({ tx, ty });
-            }
-          }
-        }
-
-        prevFrame = Buffer.from(frame);
-        if (dirtyTiles.length === 0) continue;
-
-        // Encode only dirty 80x80 tiles in parallel with native libjpeg-turbo (sharp)
-        const encoded = await Promise.all(
-          dirtyTiles.map(async ({ tx, ty }) => {
-            const tileBuf = extractTileRgb(frame, tx, ty);
-            const jpg = await sharp(tileBuf, { raw: { width: TILE_SIZE, height: TILE_SIZE, channels: 3 } })
-              .jpeg({ quality: 78 })
-              .toBuffer();
-            return { tx, ty, jpg };
-          })
-        );
-
-        // Pack 0x03 batch: [0x03][count:u16][tx:u8, ty:u8, len:u32, jpgBytes]...
-        let totalLen = 3;
-        for (const t of encoded) totalLen += 6 + t.jpg.length;
-
-        const packet = Buffer.allocUnsafe(totalLen);
-        packet[0] = 0x03;
-        packet.writeUInt16BE(encoded.length, 1);
-        let offset = 3;
-        for (const t of encoded) {
-          packet[offset] = t.tx;
-          packet[offset + 1] = t.ty;
-          packet.writeUInt32BE(t.jpg.length, offset + 2);
-          t.jpg.copy(packet, offset + 6);
-          offset += 6 + t.jpg.length;
-        }
-        broadcastRaw(packet);
-      }
-    } catch (err) {
-      console.error("[SyncScreen] Tile encode error:", err.message);
-    } finally {
-      encoding = false;
-    }
-  }
-
-  function tileChanged(curr, prev, tx, ty) {
-    const startX = tx * TILE_SIZE;
-    const startY = ty * TILE_SIZE;
-    const rowBytes = TILE_SIZE * 3;
-    const stride = WIDTH * 3;
-    // Sample every 2nd row for ultra-fast diffing
-    for (let y = 0; y < TILE_SIZE; y += 2) {
-      const off = (startY + y) * stride + startX * 3;
-      if (curr.compare(prev, off, off + rowBytes, off, off + rowBytes) !== 0) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function extractTileRgb(frame, tx, ty) {
-    const out = Buffer.allocUnsafe(TILE_SIZE * TILE_SIZE * 3);
-    const startX = tx * TILE_SIZE;
-    const startY = ty * TILE_SIZE;
-    const rowBytes = TILE_SIZE * 3;
-    const stride = WIDTH * 3;
-    for (let y = 0; y < TILE_SIZE; y++) {
-      const srcOff = (startY + y) * stride + startX * 3;
-      frame.copy(out, y * rowBytes, srcOff, srcOff + rowBytes);
-    }
-    return out;
-  }
 
   // 2. FFmpeg 48kHz Stereo PCM Audio
   const aProc = spawn("ffmpeg", [
@@ -214,12 +167,7 @@ async function main() {
     while (aBuf.length >= AUDIO_CHUNK_BYTES) {
       const slice = aBuf.subarray(0, AUDIO_CHUNK_BYTES);
       aBuf = aBuf.subarray(AUDIO_CHUNK_BYTES);
-      if (viewers.size > 0) {
-        const packet = Buffer.allocUnsafe(1 + slice.length);
-        packet[0] = 0x02;
-        slice.copy(packet, 1);
-        broadcastRaw(packet);
-      }
+      broadcastPacket(0x02, slice);
     }
   });
 }

@@ -40,8 +40,12 @@ repositories {
     mavenCentral()
 }
 
+jarJar.enable()
+
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    implementation 'org.jcodec:jcodec:0.2.5'
+    jarJar(group: 'org.jcodec', name: 'jcodec', version: '[0.2.5,0.2.6)')
 }
 
 jar {

@@ -4,113 +4,103 @@ import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.ResourceLocation;
+import org.jcodec.codecs.h264.H264Decoder;
+import org.jcodec.common.model.ColorSpace;
+import org.jcodec.common.model.Picture;
 
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
-import java.awt.image.DataBufferByte;
-import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 
 public class ClientFrameStore {
     private static final int SCREEN_W = 1280;
     private static final int SCREEN_H = 720;
-    private static final int TILE_SIZE = 80;
 
     private static DynamicTexture texture;
     private static ResourceLocation textureId;
+    private static int texWidth = 0;
+    private static int texHeight = 0;
 
-    private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "SyncScreen-Tile-Decoder");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final BlockingQueue<byte[]> frameQueue = new LinkedBlockingQueue<>(4);
+    private static final H264Decoder decoder = new H264Decoder();
+    private static Picture yuvScratch = Picture.create(SCREEN_W, SCREEN_H, ColorSpace.YUV420);
+    private static volatile boolean threadStarted = false;
 
-    private record DecodedTile(int tx, int ty, int w, int h, int[] abgr) {}
+    public static void updateH264Frame(byte[] annexBFrame) {
+        if (!threadStarted) {
+            threadStarted = true;
+            Thread t = new Thread(ClientFrameStore::decodeLoop, "SyncScreen-H264-Decoder");
+            t.setDaemon(true);
+            t.start();
+        }
+        // Keep queue small; drop oldest non-keyframe if lagging
+        if (frameQueue.remainingCapacity() == 0) {
+            frameQueue.poll();
+        }
+        frameQueue.offer(annexBFrame);
+    }
 
-    public static void updateDirtyTiles(byte[] batchPayload) {
-        DECODER.execute(() -> {
+    private static void decodeLoop() {
+        while (true) {
             try {
-                ByteBuffer buf = ByteBuffer.wrap(batchPayload).order(ByteOrder.BIG_ENDIAN);
-                if (buf.remaining() < 2) return;
-                int count = buf.getShort() & 0xFFFF;
-                List<DecodedTile> tiles = new ArrayList<>(count);
+                byte[] au = frameQueue.take();
+                Picture pic = decoder.decodeFrame(ByteBuffer.wrap(au), yuvScratch.getData());
+                if (pic == null) continue;
 
-                for (int i = 0; i < count; i++) {
-                    if (buf.remaining() < 6) break;
-                    int tx = buf.get() & 0xFF;
-                    int ty = buf.get() & 0xFF;
-                    int len = buf.getInt();
-                    if (len <= 0 || buf.remaining() < len) break;
-                    byte[] jpg = new byte[len];
-                    buf.get(jpg);
+                int w = pic.getCroppedWidth();
+                int h = pic.getCroppedHeight();
+                if (w <= 0 || h <= 0) continue;
 
-                    BufferedImage img = ImageIO.read(new ByteArrayInputStream(jpg));
-                    if (img == null) continue;
-                    int w = img.getWidth();
-                    int h = img.getHeight();
-                    int[] abgr = toAbgr(img, w, h);
-                    tiles.add(new DecodedTile(tx, ty, w, h, abgr));
+                byte[] yPlane = pic.getPlaneData(0);
+                byte[] uPlane = pic.getPlaneData(1);
+                byte[] vPlane = pic.getPlaneData(2);
+                int yStride = pic.getWidth();
+                int uvStride = pic.getPlaneWidth(1);
+
+                int[] abgr = new int[w * h];
+                for (int y = 0; y < h; y++) {
+                    int yRow = y * yStride;
+                    int uvRow = (y >> 1) * uvStride;
+                    int outRow = y * w;
+                    for (int x = 0; x < w; x++) {
+                        int yVal = (yPlane[yRow + x] + 128) << 8;
+                        int uVal = uPlane[uvRow + (x >> 1)];
+                        int vVal = vPlane[uvRow + (x >> 1)];
+
+                        int r = (yVal + 359 * vVal) >> 8;
+                        int g = (yVal - 88 * uVal - 183 * vVal) >> 8;
+                        int b = (yVal + 454 * uVal) >> 8;
+
+                        r = r < 0 ? 0 : (r > 255 ? 255 : r);
+                        g = g < 0 ? 0 : (g > 255 ? 255 : g);
+                        b = b < 0 ? 0 : (b > 255 ? 255 : b);
+
+                        abgr[outRow + x] = 0xFF000000 | (b << 16) | (g << 8) | r;
+                    }
                 }
 
-                if (tiles.isEmpty()) return;
-
                 Minecraft.getInstance().execute(() -> {
-                    ensureTexture();
+                    if (texture == null || texWidth != w || texHeight != h) {
+                        if (texture != null) texture.close();
+                        texture = new DynamicTexture(new NativeImage(w, h, false));
+                        texWidth = w;
+                        texHeight = h;
+                        textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
+                    }
                     NativeImage nativeImg = texture.getPixels();
-                    if (nativeImg == null) return;
-
-                    for (DecodedTile t : tiles) {
-                        int baseX = t.tx * TILE_SIZE;
-                        int baseY = t.ty * TILE_SIZE;
-                        for (int y = 0; y < t.h; y++) {
-                            int py = baseY + y;
-                            if (py >= SCREEN_H) break;
-                            int row = y * t.w;
-                            for (int x = 0; x < t.w; x++) {
-                                int px = baseX + x;
-                                if (px >= SCREEN_W) break;
-                                nativeImg.setPixelRGBA(px, py, t.abgr[row + x]);
+                    if (nativeImg != null) {
+                        for (int y = 0; y < h; y++) {
+                            int row = y * w;
+                            for (int x = 0; x < w; x++) {
+                                nativeImg.setPixelRGBA(x, y, abgr[row + x]);
                             }
                         }
+                        texture.upload();
                     }
-                    texture.upload();
                 });
+            } catch (InterruptedException e) {
+                break;
             } catch (Exception ignored) {}
-        });
-    }
-
-    private static int[] toAbgr(BufferedImage img, int w, int h) {
-        int[] abgr = new int[w * h];
-        if (img.getType() == BufferedImage.TYPE_3BYTE_BGR) {
-            byte[] bgr = ((DataBufferByte) img.getRaster().getDataBuffer()).getData();
-            for (int i = 0, p = 0; i < bgr.length && p < abgr.length; i += 3, p++) {
-                int b = bgr[i] & 0xFF;
-                int g = bgr[i + 1] & 0xFF;
-                int r = bgr[i + 2] & 0xFF;
-                abgr[p] = 0xFF000000 | (b << 16) | (g << 8) | r;
-            }
-        } else {
-            int[] argb = img.getRGB(0, 0, w, h, null, 0, w);
-            for (int i = 0; i < argb.length; i++) {
-                int c = argb[i];
-                int r = (c >> 16) & 0xFF;
-                int g = (c >> 8) & 0xFF;
-                int b = c & 0xFF;
-                abgr[i] = 0xFF000000 | (b << 16) | (g << 8) | r;
-            }
-        }
-        return abgr;
-    }
-
-    private static void ensureTexture() {
-        if (texture == null) {
-            texture = new DynamicTexture(new NativeImage(SCREEN_W, SCREEN_H, false));
-            textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
         }
     }
 
