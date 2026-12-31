@@ -2,7 +2,7 @@
 set -e
 
 # 1. Start virtual X display (1280x720)
-Xvfb :99 -screen 0 1280x720x24 -ac &
+Xvfb :99 -screen 0 960x540x24 -ac &
 export DISPLAY=:99
 sleep 1
 
@@ -11,14 +11,16 @@ pulseaudio --start --exit-idle-time=-1 --disallow-exit
 pactl load-module module-null-sink sink_name=BrowserAudio sink_properties=device.description=BrowserAudio >/dev/null
 export PULSE_SINK=BrowserAudio
 
-# 3. Launch real Chromium without automation flags
+# 3. Launch real Chromium in kiosk mode (no tab/URL bar so clicks align 1-to-1)
 CHROME_BIN=$(find /ms-playwright -name "chrome" -type f | head -n 1)
 "$CHROME_BIN" \
   --no-sandbox \
   --disable-dev-shm-usage \
   --remote-debugging-port=9222 \
   --user-data-dir=/data/chrome-profile \
-  --window-size=1280,720 \
+  --window-size=960,540 \
+  --window-position=0,0 \
+  --kiosk \
   --no-first-run \
   --no-default-browser-check \
   --autoplay-policy=no-user-gesture-required \

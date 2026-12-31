@@ -4,8 +4,8 @@ const { WebSocketServer } = require("ws");
 
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 8765);
 const STREAM_PORT = Number(process.env.STREAM_PORT || 8766);
-const WIDTH = 1280;
-const HEIGHT = 720;
+const WIDTH = 960;
+const HEIGHT = 540;
 
 async function main() {
   const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
@@ -81,16 +81,16 @@ async function main() {
     }
   }
 
-  // 1. FFmpeg 60 FPS x11grab MJPEG stream
+  // 1. FFmpeg 30 FPS x11grab MJPEG stream (low latency, zero queue buildup)
   const vProc = spawn("ffmpeg", [
     "-loglevel", "error",
     "-f", "x11grab",
     "-video_size", `${WIDTH}x${HEIGHT}`,
-    "-framerate", "60",
+    "-framerate", "30",
     "-i", ":99",
     "-f", "image2pipe",
     "-vcodec", "mjpeg",
-    "-q:v", "5",
+    "-q:v", "8",
     "pipe:1"
   ]);
 

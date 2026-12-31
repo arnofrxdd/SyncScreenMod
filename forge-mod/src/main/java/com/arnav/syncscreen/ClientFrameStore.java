@@ -9,6 +9,7 @@ import org.lwjgl.opengl.GL11;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
 import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.util.concurrent.ExecutorService;
@@ -49,20 +50,28 @@ public class ClientFrameStore {
 
                 int w = img.getWidth();
                 int h = img.getHeight();
-                int[] argbPixels = img.getRGB(0, 0, w, h, null, 0, w);
-
                 int byteSize = w * h * 4;
                 if (reusableRgbaBuffer == null || reusableRgbaBuffer.capacity() != byteSize) {
                     reusableRgbaBuffer = BufferUtils.createByteBuffer(byteSize);
                 }
                 reusableRgbaBuffer.clear();
 
-                for (int i = 0; i < argbPixels.length; i++) {
-                    int argb = argbPixels[i];
-                    reusableRgbaBuffer.put((byte) ((argb >> 16) & 0xFF)); // R
-                    reusableRgbaBuffer.put((byte) ((argb >> 8) & 0xFF));  // G
-                    reusableRgbaBuffer.put((byte) (argb & 0xFF));         // B
-                    reusableRgbaBuffer.put((byte) 0xFF);                  // A
+                if (img.getType() == BufferedImage.TYPE_3BYTE_BGR) {
+                    byte[] bgr = ((DataBufferByte) img.getRaster().getDataBuffer()).getData();
+                    for (int i = 0; i < bgr.length; i += 3) {
+                        reusableRgbaBuffer.put(bgr[i + 2]); // R
+                        reusableRgbaBuffer.put(bgr[i + 1]); // G
+                        reusableRgbaBuffer.put(bgr[i]);     // B
+                        reusableRgbaBuffer.put((byte) 0xFF);
+                    }
+                } else {
+                    int[] argbPixels = img.getRGB(0, 0, w, h, null, 0, w);
+                    for (int argb : argbPixels) {
+                        reusableRgbaBuffer.put((byte) ((argb >> 16) & 0xFF));
+                        reusableRgbaBuffer.put((byte) ((argb >> 8) & 0xFF));
+                        reusableRgbaBuffer.put((byte) (argb & 0xFF));
+                        reusableRgbaBuffer.put((byte) 0xFF);
+                    }
                 }
                 reusableRgbaBuffer.flip();
 
