@@ -2,7 +2,7 @@
 set -e
 
 # 1. Start virtual X display (1280x720)
-Xvfb :99 -screen 0 960x540x24 -ac &
+Xvfb :99 -screen 0 1280x720x24 -ac &
 export DISPLAY=:99
 sleep 1
 
@@ -18,7 +18,7 @@ CHROME_BIN=$(find /ms-playwright -name "chrome" -type f | head -n 1)
   --disable-dev-shm-usage \
   --remote-debugging-port=9222 \
   --user-data-dir=/data/chrome-profile \
-  --window-size=960,540 \
+  --window-size=1280,720 \
   --window-position=0,0 \
   --kiosk \
   --no-first-run \

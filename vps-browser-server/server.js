@@ -4,8 +4,8 @@ const { WebSocketServer } = require("ws");
 
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 8765);
 const STREAM_PORT = Number(process.env.STREAM_PORT || 8766);
-const WIDTH = 960;
-const HEIGHT = 540;
+const WIDTH = 1280;
+const HEIGHT = 720;
 
 async function main() {
   const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
@@ -90,7 +90,7 @@ async function main() {
     "-i", ":99",
     "-f", "image2pipe",
     "-vcodec", "mjpeg",
-    "-q:v", "8",
+    "-q:v", "6",
     "pipe:1"
   ]);
 
