@@ -1,4 +1,5 @@
 const { spawn } = require("child_process");
+const dgram = require("dgram");
 const { chromium } = require("playwright");
 const { WebSocketServer } = require("ws");
 
@@ -148,27 +149,35 @@ async function main() {
     }
   });
 
-  // 2. FFmpeg 48kHz Stereo PCM Audio
-  const aProc = spawn("ffmpeg", [
-    "-loglevel", "error",
-    "-f", "pulse",
-    "-i", "BrowserAudio.monitor",
-    "-ac", "2",
-    "-ar", "48000",
-    "-f", "s16le",
-    "pipe:1"
-  ]);
-
-  let aBuf = Buffer.alloc(0);
-  const AUDIO_CHUNK_BYTES = 3840;
-
-  aProc.stdout.on("data", (chunk) => {
-    aBuf = Buffer.concat([aBuf, chunk]);
-    while (aBuf.length >= AUDIO_CHUNK_BYTES) {
-      const slice = aBuf.subarray(0, AUDIO_CHUNK_BYTES);
-      aBuf = aBuf.subarray(AUDIO_CHUNK_BYTES);
-      broadcastPacket(0x02, slice);
+  // 2. FFmpeg 48kHz Stereo Opus Audio via localhost RTP (1 UDP packet = 1 Opus frame)
+  const opusSock = dgram.createSocket("udp4");
+  opusSock.on("message", (msg) => {
+    if (msg.length <= 12) return;
+    const csrcCount = msg[0] & 0x0F;
+    const hasExt = (msg[0] & 0x10) !== 0;
+    let offset = 12 + csrcCount * 4;
+    if (hasExt && msg.length >= offset + 4) {
+      const extLen = msg.readUInt16BE(offset + 2) * 4;
+      offset += 4 + extLen;
     }
+    if (offset < msg.length) {
+      broadcastPacket(0x05, msg.subarray(offset));
+    }
+  });
+  opusSock.bind(18767, "127.0.0.1", () => {
+    spawn("ffmpeg", [
+      "-loglevel", "error",
+      "-f", "pulse",
+      "-i", "BrowserAudio.monitor",
+      "-ac", "2",
+      "-ar", "48000",
+      "-c:a", "libopus",
+      "-b:a", "96k",
+      "-application", "lowdelay",
+      "-frame_duration", "20",
+      "-f", "rtp",
+      "rtp://127.0.0.1:18767"
+    ]);
   });
 }
 

@@ -4,36 +4,42 @@ import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.ResourceLocation;
-import org.jcodec.codecs.h264.H264Decoder;
-import org.jcodec.common.model.ColorSpace;
-import org.jcodec.common.model.Picture;
+import org.bytedeco.ffmpeg.avcodec.AVCodec;
+import org.bytedeco.ffmpeg.avcodec.AVCodecContext;
+import org.bytedeco.ffmpeg.avcodec.AVPacket;
+import org.bytedeco.ffmpeg.avutil.AVBufferRef;
+import org.bytedeco.ffmpeg.avutil.AVDictionary;
+import org.bytedeco.ffmpeg.avutil.AVFrame;
+import org.bytedeco.ffmpeg.swscale.SwsContext;
+import org.bytedeco.javacpp.BytePointer;
+import org.bytedeco.javacpp.Pointer;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 
-public class ClientFrameStore {
-    private static final int SCREEN_W = 1280;
-    private static final int SCREEN_H = 720;
+import static org.bytedeco.ffmpeg.global.avcodec.*;
+import static org.bytedeco.ffmpeg.global.avutil.*;
+import static org.bytedeco.ffmpeg.global.swscale.*;
 
+public class ClientFrameStore {
     private static DynamicTexture texture;
     private static ResourceLocation textureId;
     private static int texWidth = 0;
     private static int texHeight = 0;
 
     private static final BlockingQueue<byte[]> frameQueue = new LinkedBlockingQueue<>(4);
-    private static final H264Decoder decoder = new H264Decoder();
-    private static Picture yuvScratch = Picture.create(SCREEN_W, SCREEN_H, ColorSpace.YUV420);
     private static volatile boolean threadStarted = false;
 
     public static void updateH264Frame(byte[] annexBFrame) {
         if (!threadStarted) {
             threadStarted = true;
-            Thread t = new Thread(ClientFrameStore::decodeLoop, "SyncScreen-H264-Decoder");
+            Thread t = new Thread(ClientFrameStore::decodeLoop, "SyncScreen-FFmpeg-H264");
             t.setDaemon(true);
             t.start();
         }
-        // Keep queue small; drop oldest non-keyframe if lagging
         if (frameQueue.remainingCapacity() == 0) {
             frameQueue.poll();
         }
@@ -41,67 +47,139 @@ public class ClientFrameStore {
     }
 
     private static void decodeLoop() {
+        av_log_set_level(AV_LOG_ERROR);
+
+        AVCodec codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+        if (codec == null) {
+            System.err.println("[SyncScreen] FFmpeg H.264 decoder not found!");
+            return;
+        }
+
+        AVCodecContext ctx = avcodec_alloc_context3(codec);
+        ctx.thread_count(4);
+        ctx.flags(ctx.flags() | AV_CODEC_FLAG_LOW_DELAY);
+
+        // Try hardware acceleration (VideoToolbox on macOS Apple Silicon, D3D11VA on Windows)
+        AVBufferRef hwDeviceCtx = new AVBufferRef();
+        int hwType = detectHwDeviceType();
+        boolean hwEnabled = false;
+        if (hwType != AV_HWDEVICE_TYPE_NONE) {
+            if (av_hwdevice_ctx_create(hwDeviceCtx, hwType, (String) null, null, 0) >= 0) {
+                ctx.hw_device_ctx(av_buffer_ref(hwDeviceCtx));
+                hwEnabled = true;
+                System.out.println("[SyncScreen] Hardware H.264 decode enabled (type=" + hwType + ")");
+            }
+        }
+
+        if (avcodec_open2(ctx, codec, (AVDictionary) null) < 0) {
+            System.err.println("[SyncScreen] Failed to open FFmpeg H.264 codec");
+            return;
+        }
+
+        AVPacket pkt = av_packet_alloc();
+        AVFrame frame = av_frame_alloc();
+        AVFrame swFrame = av_frame_alloc();
+        AVFrame rgbaFrame = av_frame_alloc();
+        SwsContext swsCtx = null;
+        int rgbaW = 0;
+        int rgbaH = 0;
+        BytePointer rgbaBuffer = null;
+
         while (true) {
             try {
                 byte[] au = frameQueue.take();
-                Picture pic = decoder.decodeFrame(ByteBuffer.wrap(au), yuvScratch.getData());
-                if (pic == null) continue;
+                BytePointer dataPtr = new BytePointer(au);
+                pkt.data(dataPtr);
+                pkt.size(au.length);
 
-                int w = pic.getCroppedWidth();
-                int h = pic.getCroppedHeight();
-                if (w <= 0 || h <= 0) continue;
+                int sendRes = avcodec_send_packet(ctx, pkt);
+                av_packet_unref(pkt);
+                dataPtr.deallocate();
+                if (sendRes < 0) continue;
 
-                byte[] yPlane = pic.getPlaneData(0);
-                byte[] uPlane = pic.getPlaneData(1);
-                byte[] vPlane = pic.getPlaneData(2);
-                int yStride = pic.getWidth();
-                int uvStride = pic.getPlaneWidth(1);
-
-                int[] abgr = new int[w * h];
-                for (int y = 0; y < h; y++) {
-                    int yRow = y * yStride;
-                    int uvRow = (y >> 1) * uvStride;
-                    int outRow = y * w;
-                    for (int x = 0; x < w; x++) {
-                        int yVal = (yPlane[yRow + x] + 128) << 8;
-                        int uVal = uPlane[uvRow + (x >> 1)];
-                        int vVal = vPlane[uvRow + (x >> 1)];
-
-                        int r = (yVal + 359 * vVal) >> 8;
-                        int g = (yVal - 88 * uVal - 183 * vVal) >> 8;
-                        int b = (yVal + 454 * uVal) >> 8;
-
-                        r = r < 0 ? 0 : (r > 255 ? 255 : r);
-                        g = g < 0 ? 0 : (g > 255 ? 255 : g);
-                        b = b < 0 ? 0 : (b > 255 ? 255 : b);
-
-                        abgr[outRow + x] = 0xFF000000 | (b << 16) | (g << 8) | r;
-                    }
-                }
-
-                Minecraft.getInstance().execute(() -> {
-                    if (texture == null || texWidth != w || texHeight != h) {
-                        if (texture != null) texture.close();
-                        texture = new DynamicTexture(new NativeImage(w, h, false));
-                        texWidth = w;
-                        texHeight = h;
-                        textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
-                    }
-                    NativeImage nativeImg = texture.getPixels();
-                    if (nativeImg != null) {
-                        for (int y = 0; y < h; y++) {
-                            int row = y * w;
-                            for (int x = 0; x < w; x++) {
-                                nativeImg.setPixelRGBA(x, y, abgr[row + x]);
-                            }
+                while (avcodec_receive_frame(ctx, frame) >= 0) {
+                    AVFrame srcFrame = frame;
+                    if (hwEnabled && frame.format() == AV_PIX_FMT_VIDEOTOOLBOX) {
+                        if (av_hwframe_transfer_data(swFrame, frame, 0) >= 0) {
+                            srcFrame = swFrame;
+                        } else {
+                            continue;
                         }
-                        texture.upload();
+                    } else if (hwEnabled && isHwFormat(frame.format())) {
+                        if (av_hwframe_transfer_data(swFrame, frame, 0) >= 0) {
+                            srcFrame = swFrame;
+                        } else {
+                            continue;
+                        }
                     }
-                });
+
+                    int w = srcFrame.width();
+                    int h = srcFrame.height();
+                    if (w <= 0 || h <= 0) continue;
+
+                    if (rgbaW != w || rgbaH != h || rgbaBuffer == null) {
+                        if (rgbaBuffer != null) av_free(rgbaBuffer);
+                        int numBytes = av_image_get_buffer_size(AV_PIX_FMT_RGBA, w, h, 1);
+                        rgbaBuffer = new BytePointer(av_malloc(numBytes));
+                        av_image_fill_arrays(rgbaFrame.data(), rgbaFrame.linesize(), rgbaBuffer, AV_PIX_FMT_RGBA, w, h, 1);
+                        rgbaW = w;
+                        rgbaH = h;
+                    }
+
+                    swsCtx = sws_getCachedContext(
+                        swsCtx,
+                        w, h, srcFrame.format(),
+                        w, h, AV_PIX_FMT_RGBA,
+                        SWS_BILINEAR, null, null, (double[]) null
+                    );
+                    if (swsCtx == null) continue;
+
+                    sws_scale(swsCtx, srcFrame.data(), srcFrame.linesize(), 0, h, rgbaFrame.data(), rgbaFrame.linesize());
+
+                    int stride = rgbaFrame.linesize(0);
+                    int byteCount = stride * h;
+                    byte[] copy = new byte[byteCount];
+                    rgbaFrame.data(0).get(copy, 0, byteCount);
+
+                    Minecraft.getInstance().execute(() -> {
+                        if (texture == null || texWidth != w || texHeight != h) {
+                            if (texture != null) texture.close();
+                            texture = new DynamicTexture(new NativeImage(w, h, false));
+                            texWidth = w;
+                            texHeight = h;
+                            textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
+                        }
+                        NativeImage nativeImg = texture.getPixels();
+                        if (nativeImg != null) {
+                            IntBuffer intBuf = ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+                            int rowInts = stride / 4;
+                            for (int y = 0; y < h; y++) {
+                                int rowOffset = y * rowInts;
+                                for (int x = 0; x < w; x++) {
+                                    nativeImg.setPixelRGBA(x, y, intBuf.get(rowOffset + x));
+                                }
+                            }
+                            texture.upload();
+                        }
+                    });
+                }
             } catch (InterruptedException e) {
                 break;
-            } catch (Exception ignored) {}
+            } catch (Throwable t) {
+                t.printStackTrace();
+            }
         }
+    }
+
+    private static int detectHwDeviceType() {
+        String os = System.getProperty("os.name", "").toLowerCase();
+        if (os.contains("mac")) return AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+        if (os.contains("win")) return AV_HWDEVICE_TYPE_D3D11VA;
+        return AV_HWDEVICE_TYPE_NONE;
+    }
+
+    private static boolean isHwFormat(int fmt) {
+        return fmt == AV_PIX_FMT_VIDEOTOOLBOX || fmt == AV_PIX_FMT_D3D11 || fmt == AV_PIX_FMT_DXVA2_VLD;
     }
 
     public static ResourceLocation getTextureId() {

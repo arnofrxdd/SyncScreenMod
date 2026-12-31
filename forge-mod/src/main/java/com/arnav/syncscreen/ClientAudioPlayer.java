@@ -1,13 +1,33 @@
 package com.arnav.syncscreen;
 
+import org.bytedeco.ffmpeg.avcodec.AVCodec;
+import org.bytedeco.ffmpeg.avcodec.AVCodecContext;
+import org.bytedeco.ffmpeg.avcodec.AVPacket;
+import org.bytedeco.ffmpeg.avutil.AVChannelLayout;
+import org.bytedeco.ffmpeg.avutil.AVDictionary;
+import org.bytedeco.ffmpeg.avutil.AVFrame;
+import org.bytedeco.ffmpeg.swresample.SwrContext;
+import org.bytedeco.javacpp.BytePointer;
+import org.bytedeco.javacpp.PointerPointer;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.openal.AL10;
 
 import java.nio.ByteBuffer;
 
+import static org.bytedeco.ffmpeg.global.avcodec.*;
+import static org.bytedeco.ffmpeg.global.avutil.*;
+import static org.bytedeco.ffmpeg.global.swresample.*;
+
 public class ClientAudioPlayer {
     private static int sourceId = -1;
     private static final int MAX_QUEUED = 16;
+
+    private static AVCodecContext opusCtx;
+    private static AVPacket opusPkt;
+    private static AVFrame opusFrame;
+    private static SwrContext swrCtx;
+    private static BytePointer pcmOutPtr;
+    private static boolean opusReady = false;
 
     public static synchronized void init() {
         if (sourceId != -1) return;
@@ -21,19 +41,74 @@ public class ClientAudioPlayer {
         }
     }
 
+    private static synchronized void initOpus() {
+        if (opusReady) return;
+        try {
+            AVCodec codec = avcodec_find_decoder(AV_CODEC_ID_OPUS);
+            if (codec == null) return;
+            opusCtx = avcodec_alloc_context3(codec);
+            opusCtx.sample_rate(48000);
+            AVChannelLayout chLayout = new AVChannelLayout();
+            av_channel_layout_default(chLayout, 2);
+            opusCtx.ch_layout(chLayout);
+            if (avcodec_open2(opusCtx, codec, (AVDictionary) null) < 0) return;
+
+            opusPkt = av_packet_alloc();
+            opusFrame = av_frame_alloc();
+            pcmOutPtr = new BytePointer(av_malloc(16384));
+            opusReady = true;
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    public static synchronized void enqueueOpus(byte[] opusBytes) {
+        if (!opusReady) initOpus();
+        if (!opusReady) return;
+        try {
+            BytePointer dataPtr = new BytePointer(opusBytes);
+            opusPkt.data(dataPtr);
+            opusPkt.size(opusBytes.length);
+            int res = avcodec_send_packet(opusCtx, opusPkt);
+            av_packet_unref(opusPkt);
+            dataPtr.deallocate();
+            if (res < 0) return;
+
+            while (avcodec_receive_frame(opusCtx, opusFrame) >= 0) {
+                if (swrCtx == null) {
+                    swrCtx = swr_alloc();
+                    AVChannelLayout outLayout = new AVChannelLayout();
+                    av_channel_layout_default(outLayout, 2);
+                    swr_alloc_set_opts2(
+                        swrCtx,
+                        outLayout, AV_SAMPLE_FMT_S16, 48000,
+                        opusFrame.ch_layout(), opusFrame.format(), opusFrame.sample_rate(),
+                        0, null
+                    );
+                    swr_init(swrCtx);
+                }
+                int outSamples = swr_convert(swrCtx, new PointerPointer<>(pcmOutPtr), 4096, opusFrame.data(), opusFrame.nb_samples());
+                if (outSamples > 0) {
+                    int byteCount = outSamples * 2 * 2;
+                    byte[] pcm = new byte[byteCount];
+                    pcmOutPtr.get(pcm, 0, byteCount);
+                    enqueuePcm(pcm);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public static synchronized void enqueuePcm(byte[] pcmBytes) {
         if (sourceId == -1) init();
         if (sourceId == -1) return;
 
         try {
-            // Reclaim finished OpenAL buffers
             int processed = AL10.alGetSourcei(sourceId, AL10.AL_BUFFERS_PROCESSED);
             while (processed-- > 0) {
                 int oldBuf = AL10.alSourceUnqueueBuffers(sourceId);
                 AL10.alDeleteBuffers(oldBuf);
             }
 
-            // Drop excess if audio fell behind
             int queued = AL10.alGetSourcei(sourceId, AL10.AL_BUFFERS_QUEUED);
             if (queued >= MAX_QUEUED) return;
 

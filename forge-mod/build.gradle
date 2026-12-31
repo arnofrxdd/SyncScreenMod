@@ -40,15 +40,30 @@ repositories {
     mavenCentral()
 }
 
-jarJar.enable()
+configurations {
+    bundle
+    implementation.extendsFrom(bundle)
+}
 
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
-    implementation 'org.jcodec:jcodec:0.2.5'
-    jarJar(group: 'org.jcodec', name: 'jcodec', version: '[0.2.5,0.2.6)')
+
+    bundle 'org.bytedeco:javacpp:1.5.10'
+    bundle 'org.bytedeco:javacpp:1.5.10:macosx-arm64'
+    bundle 'org.bytedeco:javacpp:1.5.10:windows-x86_64'
+
+    bundle 'org.bytedeco:ffmpeg:6.1.1-1.5.10'
+    bundle 'org.bytedeco:ffmpeg:6.1.1-1.5.10:macosx-arm64'
+    bundle 'org.bytedeco:ffmpeg:6.1.1-1.5.10:windows-x86_64'
 }
 
 jar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from {
+        configurations.bundle.collect { it.isDirectory() ? it : zipTree(it) }
+    } {
+        exclude 'META-INF/MANIFEST.MF', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'module-info.class'
+    }
     manifest {
         attributes([
             "Specification-Title"     : mod_id,

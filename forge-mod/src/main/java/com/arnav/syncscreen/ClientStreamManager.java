@@ -76,6 +76,8 @@ public class ClientStreamManager {
                                 System.arraycopy(packet, 1, payload, 0, payload.length);
                                 if (type == 0x04) {
                                     ClientFrameStore.updateH264Frame(payload);
+                                } else if (type == 0x05) {
+                                    ClientAudioPlayer.enqueueOpus(payload);
                                 } else if (type == 0x02) {
                                     ClientAudioPlayer.enqueuePcm(payload);
                                 }
