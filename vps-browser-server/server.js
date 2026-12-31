@@ -6,25 +6,18 @@ const WIDTH = 1280;
 const HEIGHT = 720;
 
 async function main() {
-  const browser = await chromium.launch({
-    headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage"]
-  });
-  const context = await browser.newContext({
-    viewport: { width: WIDTH, height: HEIGHT },
-    deviceScaleFactor: 1
-  });
-  const page = await context.newPage();
+  const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
+  const context = browser.contexts()[0] || await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT } });
+  const page = context.pages()[0] || await context.newPage();
+  await page.setViewportSize({ width: WIDTH, height: HEIGHT });
+
   const cdp = await context.newCDPSession(page);
 
-  await page.goto("https://www.google.com", { waitUntil: "domcontentloaded" });
-
   const wss = new WebSocketServer({ host: "127.0.0.1", port: PORT });
-  console.log(`[SyncScreen] 720p CDP Screencast listening on ws://127.0.0.1:${PORT}`);
+  console.log(`[SyncScreen] 720p Real Chromium (CDP) listening on ws://127.0.0.1:${PORT}`);
 
   const clients = new Set();
 
-  // Hardware-composited CDP Screencast pushes frames only when pixels change (much faster & higher quality than screenshot)
   await cdp.send("Page.startScreencast", {
     format: "jpeg",
     quality: 80,
@@ -51,7 +44,6 @@ async function main() {
     clients.add(ws);
     console.log(`[SyncScreen] Forge server connected (${clients.size})`);
 
-    // Send an immediate frame on connect so client doesn't wait for page movement
     page.screenshot({ type: "jpeg", quality: 80 }).then((buf) => {
       if (ws.readyState === 1) ws.send(buf);
     }).catch(() => {});
