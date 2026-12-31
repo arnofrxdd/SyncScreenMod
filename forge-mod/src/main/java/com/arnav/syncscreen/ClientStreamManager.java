@@ -74,8 +74,8 @@ public class ClientStreamManager {
                                 byte type = packet[0];
                                 byte[] payload = new byte[packet.length - 1];
                                 System.arraycopy(packet, 1, payload, 0, payload.length);
-                                if (type == 0x01) {
-                                    ClientFrameStore.updateFrame(payload);
+                                if (type == 0x03) {
+                                    ClientFrameStore.updateDirtyTiles(payload);
                                 } else if (type == 0x02) {
                                     ClientAudioPlayer.enqueuePcm(payload);
                                 }

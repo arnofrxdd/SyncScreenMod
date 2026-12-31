@@ -1,13 +1,14 @@
 {
   "name": "vps-browser-server",
   "version": "1.0.0",
-  "description": "Single-source-of-truth headless Chromium server for SyncScreenMod",
+  "description": "Single-source-of-truth Chromium server with noVNC-style dirty-tile streaming for SyncScreenMod",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
     "playwright": "1.49.0",
+    "sharp": "^0.33.5",
     "ws": "^8.18.0"
   }
 }

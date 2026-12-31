@@ -9,90 +9,108 @@ import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferByte;
 import java.io.ByteArrayInputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicReference;
 
 public class ClientFrameStore {
+    private static final int SCREEN_W = 1280;
+    private static final int SCREEN_H = 720;
+    private static final int TILE_SIZE = 80;
+
     private static DynamicTexture texture;
     private static ResourceLocation textureId;
-    private static int texWidth = 0;
-    private static int texHeight = 0;
 
     private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "SyncScreen-JPEG-Decoder");
+        Thread t = new Thread(r, "SyncScreen-Tile-Decoder");
         t.setDaemon(true);
         return t;
     });
-    private static final AtomicReference<byte[]> pendingJpeg = new AtomicReference<>(null);
-    private static volatile boolean decoding = false;
 
-    public static void updateFrame(byte[] jpegBytes) {
-        pendingJpeg.set(jpegBytes);
-        if (!decoding) {
-            decoding = true;
-            DECODER.execute(ClientFrameStore::decodeLoop);
-        }
-    }
+    private record DecodedTile(int tx, int ty, int w, int h, int[] abgr) {}
 
-    private static void decodeLoop() {
-        try {
-            while (true) {
-                byte[] jpeg = pendingJpeg.getAndSet(null);
-                if (jpeg == null) break;
+    public static void updateDirtyTiles(byte[] batchPayload) {
+        DECODER.execute(() -> {
+            try {
+                ByteBuffer buf = ByteBuffer.wrap(batchPayload).order(ByteOrder.BIG_ENDIAN);
+                if (buf.remaining() < 2) return;
+                int count = buf.getShort() & 0xFFFF;
+                List<DecodedTile> tiles = new ArrayList<>(count);
 
-                BufferedImage img = ImageIO.read(new ByteArrayInputStream(jpeg));
-                if (img == null) continue;
+                for (int i = 0; i < count; i++) {
+                    if (buf.remaining() < 6) break;
+                    int tx = buf.get() & 0xFF;
+                    int ty = buf.get() & 0xFF;
+                    int len = buf.getInt();
+                    if (len <= 0 || buf.remaining() < len) break;
+                    byte[] jpg = new byte[len];
+                    buf.get(jpg);
 
-                int w = img.getWidth();
-                int h = img.getHeight();
-                int[] abgrPixels = new int[w * h];
-
-                if (img.getType() == BufferedImage.TYPE_3BYTE_BGR) {
-                    byte[] bgr = ((DataBufferByte) img.getRaster().getDataBuffer()).getData();
-                    for (int i = 0, p = 0; i < bgr.length && p < abgrPixels.length; i += 3, p++) {
-                        int b = bgr[i] & 0xFF;
-                        int g = bgr[i + 1] & 0xFF;
-                        int r = bgr[i + 2] & 0xFF;
-                        abgrPixels[p] = 0xFF000000 | (b << 16) | (g << 8) | r;
-                    }
-                } else {
-                    int[] argb = img.getRGB(0, 0, w, h, null, 0, w);
-                    for (int i = 0; i < argb.length; i++) {
-                        int c = argb[i];
-                        int r = (c >> 16) & 0xFF;
-                        int g = (c >> 8) & 0xFF;
-                        int b = c & 0xFF;
-                        abgrPixels[i] = 0xFF000000 | (b << 16) | (g << 8) | r;
-                    }
+                    BufferedImage img = ImageIO.read(new ByteArrayInputStream(jpg));
+                    if (img == null) continue;
+                    int w = img.getWidth();
+                    int h = img.getHeight();
+                    int[] abgr = toAbgr(img, w, h);
+                    tiles.add(new DecodedTile(tx, ty, w, h, abgr));
                 }
 
+                if (tiles.isEmpty()) return;
+
                 Minecraft.getInstance().execute(() -> {
-                    if (texture == null || texWidth != w || texHeight != h) {
-                        if (texture != null) texture.close();
-                        texture = new DynamicTexture(new NativeImage(w, h, false));
-                        texWidth = w;
-                        texHeight = h;
-                        textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
-                    }
+                    ensureTexture();
                     NativeImage nativeImg = texture.getPixels();
-                    if (nativeImg != null) {
-                        for (int y = 0; y < h; y++) {
-                            int row = y * w;
-                            for (int x = 0; x < w; x++) {
-                                nativeImg.setPixelRGBA(x, y, abgrPixels[row + x]);
+                    if (nativeImg == null) return;
+
+                    for (DecodedTile t : tiles) {
+                        int baseX = t.tx * TILE_SIZE;
+                        int baseY = t.ty * TILE_SIZE;
+                        for (int y = 0; y < t.h; y++) {
+                            int py = baseY + y;
+                            if (py >= SCREEN_H) break;
+                            int row = y * t.w;
+                            for (int x = 0; x < t.w; x++) {
+                                int px = baseX + x;
+                                if (px >= SCREEN_W) break;
+                                nativeImg.setPixelRGBA(px, py, t.abgr[row + x]);
                             }
                         }
-                        texture.upload();
                     }
+                    texture.upload();
                 });
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private static int[] toAbgr(BufferedImage img, int w, int h) {
+        int[] abgr = new int[w * h];
+        if (img.getType() == BufferedImage.TYPE_3BYTE_BGR) {
+            byte[] bgr = ((DataBufferByte) img.getRaster().getDataBuffer()).getData();
+            for (int i = 0, p = 0; i < bgr.length && p < abgr.length; i += 3, p++) {
+                int b = bgr[i] & 0xFF;
+                int g = bgr[i + 1] & 0xFF;
+                int r = bgr[i + 2] & 0xFF;
+                abgr[p] = 0xFF000000 | (b << 16) | (g << 8) | r;
             }
-        } catch (Exception ignored) {
-        } finally {
-            decoding = false;
-            if (pendingJpeg.get() != null) {
-                updateFrame(pendingJpeg.getAndSet(null));
+        } else {
+            int[] argb = img.getRGB(0, 0, w, h, null, 0, w);
+            for (int i = 0; i < argb.length; i++) {
+                int c = argb[i];
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                abgr[i] = 0xFF000000 | (b << 16) | (g << 8) | r;
             }
+        }
+        return abgr;
+    }
+
+    private static void ensureTexture() {
+        if (texture == null) {
+            texture = new DynamicTexture(new NativeImage(SCREEN_W, SCREEN_H, false));
+            textureId = Minecraft.getInstance().getTextureManager().register("syncscreen_live", texture);
         }
     }
 
