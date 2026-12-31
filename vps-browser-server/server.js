@@ -90,20 +90,22 @@ async function main() {
   // 1. FFmpeg 60 FPS x11grab -> H.264 Baseline Zero-Latency Annex-B stream
   const vProc = spawn("ffmpeg", [
     "-loglevel", "error",
+    "-thread_queue_size", "512",
     "-f", "x11grab",
     "-video_size", `${WIDTH}x${HEIGHT}`,
     "-framerate", "60",
     "-i", ":99",
     "-c:v", "libx264",
+    "-threads", "4",
     "-preset", "ultrafast",
     "-tune", "zerolatency",
     "-profile:v", "baseline",
     "-pix_fmt", "yuv420p",
-    "-g", "30",
+    "-g", "120",
     "-bf", "0",
-    "-b:v", "2200k",
-    "-maxrate", "2800k",
-    "-bufsize", "1200k",
+    "-b:v", "2500k",
+    "-maxrate", "3000k",
+    "-bufsize", "3000k",
     "-f", "h264",
     "pipe:1"
   ]);
@@ -167,6 +169,7 @@ async function main() {
   opusSock.bind(18767, "127.0.0.1", () => {
     spawn("ffmpeg", [
       "-loglevel", "error",
+      "-thread_queue_size", "512",
       "-f", "pulse",
       "-i", "BrowserAudio.monitor",
       "-ac", "2",
@@ -177,7 +180,9 @@ async function main() {
       "-frame_duration", "20",
       "-f", "rtp",
       "rtp://127.0.0.1:18767"
-    ]);
+    ], {
+      env: { ...process.env, PULSE_LATENCY_MSEC: "20" }
+    });
   });
 }
 

@@ -20,7 +20,7 @@ import static org.bytedeco.ffmpeg.global.swresample.*;
 
 public class ClientAudioPlayer {
     private static int sourceId = -1;
-    private static final int MAX_QUEUED = 16;
+    private static final int MAX_QUEUED = 40;
 
     private static AVCodecContext opusCtx;
     private static AVPacket opusPkt;

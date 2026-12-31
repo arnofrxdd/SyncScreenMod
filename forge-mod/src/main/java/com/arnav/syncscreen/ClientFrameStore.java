@@ -84,6 +84,8 @@ public class ClientFrameStore {
         int rgbaW = 0;
         int rgbaH = 0;
         BytePointer rgbaBuffer = null;
+        byte[][] uploadBuffers = new byte[2][];
+        int bufIdx = 0;
 
         while (true) {
             try {
@@ -138,7 +140,11 @@ public class ClientFrameStore {
 
                     int stride = rgbaFrame.linesize(0);
                     int byteCount = stride * h;
-                    byte[] copy = new byte[byteCount];
+                    if (uploadBuffers[bufIdx] == null || uploadBuffers[bufIdx].length != byteCount) {
+                        uploadBuffers[bufIdx] = new byte[byteCount];
+                    }
+                    final byte[] copy = uploadBuffers[bufIdx];
+                    bufIdx ^= 1;
                     rgbaFrame.data(0).get(copy, 0, byteCount);
 
                     Minecraft.getInstance().execute(() -> {
