@@ -18,10 +18,17 @@ public class BrowserControlScreen extends Screen {
 
     @Override
     protected void init() {
-        viewW = Math.min(this.width - 40, 480);
-        viewH = (int) (viewW * (480.0 / 854.0));
+        int maxW = this.width - 32;
+        int maxH = this.height - 56;
+        if (maxW * 9 <= maxH * 16) {
+            viewW = maxW;
+            viewH = (int) (viewW * (9.0 / 16.0));
+        } else {
+            viewH = maxH;
+            viewW = (int) (viewH * (16.0 / 9.0));
+        }
         viewX = (this.width - viewW) / 2;
-        viewY = 44;
+        viewY = 40;
 
         addRenderableWidget(Button.builder(Component.literal("<"), b ->
             NetworkHandler.sendInputToServer("{\"type\":\"back\"}")

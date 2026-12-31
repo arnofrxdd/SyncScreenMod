@@ -2,27 +2,59 @@ const { chromium } = require("playwright");
 const { WebSocketServer } = require("ws");
 
 const PORT = Number(process.env.PORT || 8765);
-const WIDTH = 854;
-const HEIGHT = 480;
-const FPS = 18;
+const WIDTH = 1280;
+const HEIGHT = 720;
 
 async function main() {
   const browser = await chromium.launch({
     headless: true,
     args: ["--no-sandbox", "--disable-dev-shm-usage"]
   });
-  const context = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT } });
+  const context = await browser.newContext({
+    viewport: { width: WIDTH, height: HEIGHT },
+    deviceScaleFactor: 1
+  });
   const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+
   await page.goto("https://www.google.com", { waitUntil: "domcontentloaded" });
 
   const wss = new WebSocketServer({ host: "127.0.0.1", port: PORT });
-  console.log(`[SyncScreen] Headless Chrome listening on ws://127.0.0.1:${PORT}`);
+  console.log(`[SyncScreen] 720p CDP Screencast listening on ws://127.0.0.1:${PORT}`);
 
   const clients = new Set();
+
+  // Hardware-composited CDP Screencast pushes frames only when pixels change (much faster & higher quality than screenshot)
+  await cdp.send("Page.startScreencast", {
+    format: "jpeg",
+    quality: 80,
+    maxWidth: WIDTH,
+    maxHeight: HEIGHT,
+    everyNthFrame: 1
+  });
+
+  cdp.on("Page.screencastFrame", async (event) => {
+    try {
+      await cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId });
+    } catch (_) {}
+
+    if (clients.size === 0) return;
+    const buf = Buffer.from(event.data, "base64");
+    for (const ws of clients) {
+      if (ws.readyState === 1 && ws.bufferedAmount < 512 * 1024) {
+        ws.send(buf);
+      }
+    }
+  });
 
   wss.on("connection", (ws) => {
     clients.add(ws);
     console.log(`[SyncScreen] Forge server connected (${clients.size})`);
+
+    // Send an immediate frame on connect so client doesn't wait for page movement
+    page.screenshot({ type: "jpeg", quality: 80 }).then((buf) => {
+      if (ws.readyState === 1) ws.send(buf);
+    }).catch(() => {});
 
     ws.on("message", async (raw) => {
       try {
@@ -64,16 +96,6 @@ async function main() {
 
     ws.on("close", () => clients.delete(ws));
   });
-
-  setInterval(async () => {
-    if (clients.size === 0) return;
-    try {
-      const buf = await page.screenshot({ type: "jpeg", quality: 65 });
-      for (const ws of clients) {
-        if (ws.readyState === 1) ws.send(buf);
-      }
-    } catch (_) {}
-  }, Math.round(1000 / FPS));
 }
 
 main().catch((err) => {

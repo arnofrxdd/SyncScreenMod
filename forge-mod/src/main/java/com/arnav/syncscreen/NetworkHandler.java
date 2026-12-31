@@ -46,7 +46,7 @@ public class NetworkHandler {
         }
 
         public static FramePacket decode(FriendlyByteBuf buf) {
-            return new FramePacket(buf.readByteArray(1_048_576));
+            return new FramePacket(buf.readByteArray(2_097_152));
         }
 
         public static void handle(FramePacket msg, Supplier<NetworkEvent.Context> ctx) {
